@@ -108,6 +108,24 @@ export interface PersistedProgress {
   bestStreak: number;
   lastDailyWon: string | null;
   settings: GameSettings;
+  /** Best score and fastest clear per classic level. */
+  levelBest: Record<number, LevelBest>;
+}
+
+export interface LevelBest {
+  score: number;
+  timeMs: number;
+}
+
+export interface WinSummary {
+  arrowPoints: number;
+  heartBonus: number;
+  speedBonus: number;
+  total: number;
+  underPar: boolean;
+  newBestScore: boolean;
+  newBestTime: boolean;
+  stars: number;
 }
 
 export interface MoveRecord {
@@ -128,6 +146,11 @@ export interface ActiveRun {
   mistakes: number;
   startedAt: number;
   elapsedMs: number;
+  /** Target clear time; finishing under it earns a speed bonus. */
+  parMs: number;
+  /** performance.now() of the last timer tick while running, or 0 when paused. */
+  lastTickAt: number;
+  win: WinSummary | null;
   lastClearAt: number;
   clearedIds: string[];
   hintArrowId: string | null;

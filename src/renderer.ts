@@ -12,6 +12,7 @@ interface ArrowDom {
   arrow: ArrowData;
   group: SVGGElement;
   shadow: SVGPathElement;
+  side: SVGPathElement;
   body: SVGPathElement;
   accent: SVGPathElement;
   tailDot: SVGCircleElement;
@@ -20,6 +21,9 @@ interface ArrowDom {
   hintHalo: SVGPathElement;
   isAnimating: boolean;
 }
+
+/** Offset of the darker "side" layer that gives arrows a raised, candy-tube look. */
+const SIDE_DROP = 4.5;
 
 interface PolylineMetrics {
   points: Point[];
@@ -165,6 +169,7 @@ export class BoardRenderer {
   private onArrowTap: (arrowId: string) => void;
   private onUnlockAudio: () => void;
   private animFrames = new Set<number>();
+  private activeExits = 0;
 
   constructor(container: HTMLElement, options: BoardRendererOptions) {
     this.container = container;
@@ -213,9 +218,15 @@ export class BoardRenderer {
     this.refreshGuide();
   }
 
+  /** Number of arrows still flying off the board. */
+  public get exitsInFlight(): number {
+    return this.activeExits;
+  }
+
   public renderLevel(level: LevelData): void {
     for (const raf of this.animFrames) cancelAnimationFrame(raf);
     this.animFrames.clear();
+    this.activeExits = 0;
 
     this.level = level;
     this.hoveredId = null;
@@ -249,21 +260,29 @@ export class BoardRenderer {
         const px = this.pad + x * this.cellSize;
         const py = this.pad + y * this.cellSize;
         const inset = 3;
-        const tile = createSvg('rect', {
+        const rim = createSvg('rect', {
           x: px + inset,
           y: py + inset,
           width: this.cellSize - inset * 2,
           height: this.cellSize - inset * 2,
+          rx: 13,
+          class: 'board-cell-rim',
+        });
+        const tile = createSvg('rect', {
+          x: px + inset,
+          y: py + inset + 2,
+          width: this.cellSize - inset * 2,
+          height: this.cellSize - inset * 2 - 2,
           rx: 12,
           class: 'board-cell',
         });
         const dot = createSvg('circle', {
           cx: px + this.cellSize / 2,
-          cy: py + this.cellSize / 2,
-          r: 2.2,
+          cy: py + this.cellSize / 2 + 1,
+          r: 2.4,
           class: 'board-cell-dot',
         });
-        this.cellsLayer.append(tile, dot);
+        this.cellsLayer.append(rim, tile, dot);
       }
     }
 
@@ -312,8 +331,15 @@ export class BoardRenderer {
     const shadow = createSvg('path', {
       d: pathStr,
       class: 'arrow-shadow',
+      'stroke-width': strokeW + 2,
+      transform: `translate(0, ${SIDE_DROP + 5})`,
+    });
+
+    const side = createSvg('path', {
+      d: pathStr,
+      class: 'arrow-side',
       'stroke-width': strokeW,
-      transform: 'translate(0, 3.5)',
+      transform: `translate(0, ${SIDE_DROP})`,
     });
 
     const body = createSvg('path', {
@@ -325,7 +351,8 @@ export class BoardRenderer {
     const accent = createSvg('path', {
       d: accentPathStr,
       class: `arrow-accent accent-pattern-${arrow.tone}`,
-      'stroke-width': Math.max(3, strokeW * 0.2),
+      'stroke-width': Math.max(4, strokeW * 0.26),
+      transform: `translate(${(-strokeW * 0.06).toFixed(2)}, ${(-strokeW * 0.16).toFixed(2)})`,
     });
 
     const tailDot = createSvg('circle', {
@@ -337,21 +364,37 @@ export class BoardRenderer {
 
     // Crisp balanced arrowhead pointing right at (0,0), rotated to arrow direction.
     const hs = this.cellSize * 0.34;
+    const headPts = `${hs},0 ${-hs * 0.56},${-hs * 0.72} ${-hs * 0.28},0 ${-hs * 0.56},${hs * 0.72}`;
     const headPoly = createSvg('polygon', {
-      points: `${hs},0 ${-hs * 0.56},${-hs * 0.72} ${-hs * 0.28},0 ${-hs * 0.56},${hs * 0.72}`,
+      points: headPts,
       class: 'arrow-head',
+      'stroke-linejoin': 'round',
+    });
+    const headSide = createSvg('polygon', {
+      points: headPts,
+      class: 'arrow-head-side',
+      'stroke-linejoin': 'round',
     });
     const headGroup = createSvg('g', {
       transform: `translate(${headPt.x.toFixed(2)}, ${headPt.y.toFixed(2)}) rotate(${angle})`,
     });
+    // Side layer is offset in screen space (always downward), so it sits in its own wrapper.
+    const headSideWrap = createSvg('g', { transform: `translate(0, ${SIDE_DROP})` });
+    const headSideInner = createSvg('g', {
+      transform: `translate(${headPt.x.toFixed(2)}, ${headPt.y.toFixed(2)}) rotate(${angle})`,
+      class: 'head-side-inner',
+    });
+    headSideInner.appendChild(headSide);
+    headSideWrap.appendChild(headSideInner);
     headGroup.appendChild(headPoly);
 
-    group.append(hintHalo, shadow, body, accent, tailDot, headGroup);
+    group.append(hintHalo, shadow, side, headSideWrap, body, accent, tailDot, headGroup);
 
     return {
       arrow,
       group,
       shadow,
+      side,
       body,
       accent,
       tailDot,
@@ -439,6 +482,17 @@ export class BoardRenderer {
     }
 
     dom.isAnimating = true;
+    this.activeExits++;
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      this.activeExits = Math.max(0, this.activeExits - 1);
+      dom.group.remove();
+      // An undo may have rebuilt this arrow mid-flight; only drop the map entry if it is still ours.
+      if (this.arrowDom.get(arrowId) === dom) this.arrowDom.delete(arrowId);
+      onDone?.();
+    };
     dom.group.classList.remove('is-hint', 'is-hovered', 'arrow-enter');
     if (this.hintId === arrowId) {
       this.hintId = null;
@@ -509,9 +563,13 @@ export class BoardRenderer {
       const tail = segPts[0];
 
       dom.shadow.setAttribute('d', d);
+      dom.side.setAttribute('d', d);
       dom.body.setAttribute('d', d);
       dom.accent.setAttribute('d', d);
       dom.hintHalo.setAttribute('d', d);
+      const headTransform = `translate(${tip.x.toFixed(2)}, ${tip.y.toFixed(2)}) rotate(${headAngleDeg.toFixed(1)})`;
+      const sideInner = dom.group.querySelector('.head-side-inner');
+      if (sideInner) sideInner.setAttribute('transform', headTransform);
       dom.tailDot.setAttribute('cx', tail.x.toFixed(2));
       dom.tailDot.setAttribute('cy', tail.y.toFixed(2));
       dom.headGroup.setAttribute(
@@ -521,13 +579,11 @@ export class BoardRenderer {
       const opacity = rawT > 0.72 ? Math.max(0, 1 - (rawT - 0.72) / 0.28) : 1;
       dom.group.style.opacity = opacity.toFixed(3);
 
-      if (rawT < 1) {
+      if (rawT < 1 && dom.group.isConnected) {
         const raf = requestAnimationFrame(step);
         this.animFrames.add(raf);
       } else {
-        dom.group.remove();
-        this.arrowDom.delete(arrowId);
-        onDone?.();
+        finish();
       }
     };
 

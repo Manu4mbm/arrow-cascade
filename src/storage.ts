@@ -1,5 +1,5 @@
 import { getPreviousUtcKey } from './rng';
-import type { DailyRecord, GameSettings, PersistedProgress } from './types';
+import type { DailyRecord, GameSettings, LevelBest, PersistedProgress } from './types';
 
 const STORAGE_KEY = 'arrow_cascade_v1';
 
@@ -25,6 +25,7 @@ export function createDefaultProgress(): PersistedProgress {
     bestStreak: 0,
     lastDailyWon: null,
     settings: { ...DEFAULT_SETTINGS },
+    levelBest: {},
   };
 }
 
@@ -42,6 +43,7 @@ export function loadProgress(): PersistedProgress {
       },
       levelStars: parsed.levelStars ?? {},
       dailyRecords: parsed.dailyRecords ?? {},
+      levelBest: parsed.levelBest ?? {},
     };
   } catch {
     return createDefaultProgress();
@@ -63,12 +65,20 @@ export function recordClassicWin(
   scoreDelta: number,
   arrowsCleared: number,
   maxCascade: number,
+  timeMs: number,
 ): PersistedProgress {
   const prevStars = progress.levelStars[levelId] ?? 0;
   const nextHighest = Math.max(progress.highestUnlocked, levelId + 1);
+  const prevBest: LevelBest | undefined = progress.levelBest[levelId];
+  const best: LevelBest = {
+    score: Math.max(prevBest?.score ?? 0, scoreDelta),
+    timeMs: prevBest ? Math.min(prevBest.timeMs, timeMs) : timeMs,
+  };
   return {
     ...progress,
-    currentLevel: levelId + 1,
+    // Replaying an older level must not pull the player back down the ladder.
+    currentLevel: Math.max(progress.currentLevel, levelId + 1),
+    levelBest: { ...progress.levelBest, [levelId]: best },
     highestUnlocked: nextHighest,
     totalClearedArrows: progress.totalClearedArrows + arrowsCleared,
     totalLevelsWon: progress.totalLevelsWon + 1,

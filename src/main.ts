@@ -4,6 +4,8 @@ import {
   buildDailyShareText,
   buildOccupancy,
   checkArrowClear,
+  computeParMs,
+  computeSpeedBonus,
   findBestHintArrowId,
   findNewlyUnlockedIds,
   generateLevel,
@@ -22,6 +24,7 @@ import {
   showRewardedAd,
 } from './native';
 import { BoardRenderer } from './renderer';
+import { launchConfetti } from './confetti';
 import { formatShortDate, getDailyNumber, getTodayUtcKey } from './rng';
 import {
   getActiveStreak,
@@ -37,10 +40,13 @@ import type {
   ModalType,
   PersistedProgress,
   ScreenState,
+  WinSummary,
 } from './types';
 
 const MAX_HEARTS = 3;
-const CASCADE_WINDOW_MS = 2800;
+/** Clear the next arrow within this window to grow the Cascade multiplier. */
+const CASCADE_WINDOW_MS = 2600;
+const MAX_CASCADE = 8;
 
 const ICONS = {
   flame: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12.5 2.4c.3 2.5-.6 4.7-2.2 6.3-.3-.9-.5-1.8-.3-2.9C7.6 7.4 6 10.1 6 13.1 6 16.9 8.7 20 12.2 20c3.6 0 6.3-2.9 6.3-6.7 0-4.3-2.6-8.4-6-10.9Zm-.3 15.1c-1.8 0-3.1-1.3-3.1-3.1 0-1.1.5-2.1 1.4-2.8.1.9.4 1.5 1 2 .5-1.4 1.2-2.6 1.5-4.1 1.3 1.4 2.3 3.2 2.3 5 0 1.7-1.3 3-3.1 3Z"/></svg>`,
@@ -57,6 +63,7 @@ const ICONS = {
   share: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4M15.4 6.5l-6.8 4"/></svg>`,
   close: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>`,
   play: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.2v13.6a1 1 0 0 0 1.5.86l11-6.8a1 1 0 0 0 0-1.72l-11-6.8A1 1 0 0 0 8 5.2Z"/></svg>`,
+  bolt: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M13.2 2 4.6 13.4h6.1L9.9 22l8.6-11.6h-6.1L13.2 2Z"/></svg>`,
   check: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 5 5L20 7"/></svg>`,
   emblem: `<svg viewBox="0 0 128 128" fill="none">
     <path d="M24 88 L24 46 Q24 32 38 32 L78 32" stroke="var(--tone-1)" stroke-width="15" stroke-linecap="round" stroke-linejoin="round"/>
@@ -66,6 +73,44 @@ const ICONS = {
   </svg>`,
   theme: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>`,
 } as const;
+
+/** Small looping demo board for the home screen: three arrows escape in order, then reset. */
+function heroDemoSvg(): string {
+  const C = 40;
+  const P = 10;
+  const ctr = (x: number, y: number) => [P + x * C + C / 2, P + y * C + C / 2];
+  const arrow = (cells: Array<[number, number]>, tone: number, dir: 'up' | 'right', cls: string) => {
+    const pts = cells.map(([x, y]) => ctr(x, y));
+    const head = pts[pts.length - 1];
+    const trimmed = pts.map((p) => [...p]);
+    const last = trimmed[trimmed.length - 1];
+    if (dir === 'right') last[0] -= 6;
+    else last[1] += 6;
+    const d = trimmed.map((p, i) => `${i ? 'L' : 'M'}${p[0]} ${p[1]}`).join(' ');
+    const rot = dir === 'right' ? 0 : -90;
+    const hp = '13,0 -7,-10 -3,0 -7,10';
+    return `<g class="demo-arrow ${cls} tone-${tone}">
+      <path d="${d}" class="arrow-shadow" stroke-width="19" transform="translate(0,7)"/>
+      <path d="${d}" class="arrow-side" stroke-width="17" transform="translate(0,3)"/>
+      <g transform="translate(0,3)"><polygon points="${hp}" class="arrow-head-side" transform="translate(${head[0]},${head[1]}) rotate(${rot})"/></g>
+      <path d="${d}" class="arrow-body" stroke-width="17"/>
+      <path d="${d}" class="arrow-accent" stroke-width="5" transform="translate(-1,-3)"/>
+      <circle cx="${pts[0][0]}" cy="${pts[0][1]}" r="4" class="arrow-tail-dot"/>
+      <polygon points="${hp}" class="arrow-head" transform="translate(${head[0]},${head[1]}) rotate(${rot})"/>
+    </g>`;
+  };
+  let cells = '';
+  for (let y = 0; y < 3; y++) {
+    for (let x = 0; x < 3; x++) {
+      cells += `<rect x="${P + x * C + 2}" y="${P + y * C + 2}" width="${C - 4}" height="${C - 4}" rx="9" class="board-cell"/>`;
+    }
+  }
+  return `<svg viewBox="0 0 140 140" class="hero-demo">${cells}
+    ${arrow([[0, 2], [1, 2], [1, 1]], 3, 'up', 'demo-c')}
+    ${arrow([[2, 2], [2, 1]], 2, 'up', 'demo-b')}
+    ${arrow([[0, 1], [0, 0], [1, 0]], 1, 'right', 'demo-a')}
+  </svg>`;
+}
 
 let progress: PersistedProgress = loadProgress();
 let screen: ScreenState = 'home';
@@ -113,22 +158,51 @@ function formatClock(ms: number): string {
   return `${m}:${s}`;
 }
 
+/** Accumulate real elapsed time; the clock only runs while the board is open and visible. */
+function tickTimer(): void {
+  if (!run) return;
+  const now = performance.now();
+  const running = screen === 'playing' && modal === 'none' && !document.hidden && run.win === null;
+  if (running) {
+    if (run.lastTickAt > 0) run.elapsedMs += now - run.lastTickAt;
+    run.lastTickAt = now;
+  } else {
+    run.lastTickAt = 0;
+  }
+  renderTimer();
+}
+
+function renderTimer(): void {
+  if (!run) return;
+  const el = document.getElementById('hud-timer');
+  if (el) el.textContent = formatClock(run.elapsedMs);
+  const bar = document.getElementById('par-fill');
+  const parEl = document.getElementById('hud-par');
+  const left = run.parMs - run.elapsedMs;
+  if (bar) bar.style.width = `${Math.max(0, Math.min(100, (left / run.parMs) * 100)).toFixed(1)}%`;
+  const card = document.getElementById('time-card');
+  if (card) card.classList.toggle('is-over-par', left <= 0);
+  if (parEl) {
+    parEl.textContent =
+      left > 0 ? `+${computeSpeedBonus(run.elapsedMs, run.parMs)} speed` : 'par passed';
+  }
+}
+
 function startTimer(): void {
   stopTimer();
-  timerInterval = window.setInterval(() => {
-    if (!run || screen !== 'playing' || modal !== 'none') return;
-    run.elapsedMs += 1000;
-    const el = document.getElementById('hud-timer');
-    if (el) el.textContent = formatClock(run.elapsedMs);
-  }, 1000);
+  if (run) run.lastTickAt = performance.now();
+  timerInterval = window.setInterval(tickTimer, 250);
 }
 
 function stopTimer(): void {
+  tickTimer();
   if (timerInterval !== null) {
     window.clearInterval(timerInterval);
     timerInterval = null;
   }
 }
+
+document.addEventListener('visibilitychange', () => tickTimer());
 
 function startLevel(mode: GameMode, levelId?: number): void {
   sound.unlock();
@@ -151,6 +225,9 @@ function startLevel(mode: GameMode, levelId?: number): void {
     mistakes: 0,
     startedAt: Date.now(),
     elapsedMs: 0,
+    parMs: computeParMs(levelData),
+    lastTickAt: 0,
+    win: null,
     lastClearAt: 0,
     clearedIds: [],
     hintArrowId: null,
@@ -190,10 +267,9 @@ function updateHud(): void {
   if (progressText) progressText.textContent = `${cleared}/${total}`;
 
   const scoreText = document.getElementById('hud-score');
-  if (scoreText) scoreText.textContent = String(run.score);
+  if (scoreText) scoreText.textContent = run.score.toLocaleString('en-US');
 
-  const timerText = document.getElementById('hud-timer');
-  if (timerText) timerText.textContent = formatClock(run.elapsedMs);
+  renderTimer();
 
   const fill = document.getElementById('progress-fill');
   if (fill) fill.style.width = `${pct}%`;
@@ -201,7 +277,12 @@ function updateHud(): void {
   const comboEl = document.getElementById('combo-pill');
   if (comboEl) {
     if (run.combo >= 2) {
-      comboEl.textContent = `×${run.combo} Cascade`;
+      comboEl.innerHTML = `×${run.combo} Cascade<i class="combo-drain"></i>`;
+      const drain = comboEl.querySelector<HTMLElement>('.combo-drain');
+      if (drain && run.lastClearAt > 0) {
+        const leftMs = Math.max(0, CASCADE_WINDOW_MS - (performance.now() - run.lastClearAt));
+        drain.style.animationDuration = `${leftMs}ms`;
+      }
       comboEl.classList.add('is-active');
       comboEl.classList.remove('pulse');
       void comboEl.offsetWidth;
@@ -233,7 +314,7 @@ function updateHud(): void {
     if (!run.level.spec.isDaily && run.level.spec.id === 1 && cleared === 0) {
       tipEl.textContent = 'Tap an arrow with a clear path to launch it';
     } else if (!run.level.spec.isDaily && run.level.spec.id === 1 && cleared < total) {
-      tipEl.textContent = 'Chain clears quickly to build a Cascade bonus';
+      tipEl.textContent = 'Clear the next arrow fast to grow the Cascade multiplier';
     } else {
       tipEl.textContent = '';
     }
@@ -255,13 +336,8 @@ function handleArrowTap(arrowId: string): void {
     const isFastChain = run.lastClearAt > 0 && now - run.lastClearAt <= CASCADE_WINDOW_MS;
     const prevCombo = run.combo;
 
-    if (prevCombo === 0) {
-      run.combo = unlockedIds.length > 0 ? 1 : 1;
-    } else if (isFastChain || unlockedIds.length > 0) {
-      run.combo = prevCombo + 1;
-    } else {
-      run.combo = 1;
-    }
+    // Speed is what builds the Cascade: each clear inside the window raises the multiplier.
+    run.combo = isFastChain && prevCombo > 0 ? Math.min(MAX_CASCADE, prevCombo + 1) : 1;
 
     run.maxCombo = Math.max(run.maxCombo, run.combo);
     run.lastClearAt = now;
@@ -271,7 +347,7 @@ function handleArrowTap(arrowId: string): void {
     arrow.cleared = true;
     run.clearedIds.push(arrowId);
     run.undoStack.push({ arrowId, scoreDelta, prevCombo });
-    run.tapHistory.push(run.combo >= 2 || unlockedIds.length > 0 ? 'cascade' : 'ok');
+    run.tapHistory.push(run.combo >= 2 ? 'cascade' : 'ok');
 
     if (run.hintArrowId === arrowId) run.hintArrowId = null;
 
@@ -282,13 +358,21 @@ function handleArrowTap(arrowId: string): void {
       hapticLight();
     }
 
-    const doneNow = remainingArrowsCount() === 0;
+    if (remainingArrowsCount() === 0) stopTimer();
     renderer.animateClear(arrowId, run.combo, scoreDelta, unlockedIds, () => {
-      if (doneNow && run && modal === 'none') {
+      // Re-check on landing: an undo during the exit flight can bring an arrow back.
+      if (
+        run &&
+        modal === 'none' &&
+        run.win === null &&
+        remainingArrowsCount() === 0 &&
+        (renderer?.exitsInFlight ?? 0) === 0
+      ) {
         handleWin();
       }
     });
     updateHud();
+    scheduleComboExpiry();
   } else {
     // Blocked move!
     lastLostHeartIndex = Math.max(0, run.hearts - 1);
@@ -322,15 +406,45 @@ function handleArrowTap(arrowId: string): void {
   }
 }
 
+let comboExpiryTimer: number | null = null;
+
+/** Drop the Cascade back to zero once the speed window closes, so the HUD tells the truth. */
+function scheduleComboExpiry(): void {
+  if (comboExpiryTimer !== null) window.clearTimeout(comboExpiryTimer);
+  comboExpiryTimer = window.setTimeout(() => {
+    comboExpiryTimer = null;
+    if (!run || run.lastClearAt === 0) return;
+    if (performance.now() - run.lastClearAt >= CASCADE_WINDOW_MS - 20) {
+      run.combo = 0;
+      updateHud();
+    }
+  }, CASCADE_WINDOW_MS);
+}
+
 function handleWin(): void {
-  if (!run) return;
+  if (!run || run.win) return;
   stopTimer();
   sound.playWin();
   hapticSuccess();
 
   const stars = run.hearts >= 3 ? 3 : run.hearts === 2 ? 2 : 1;
+  const arrowPoints = run.score;
   const heartBonus = run.hearts * 150;
-  run.score += heartBonus;
+  const speedBonus = computeSpeedBonus(run.elapsedMs, run.parMs);
+  run.score += heartBonus + speedBonus;
+  const prevBest = run.mode === 'classic' ? progress.levelBest[run.level.spec.id] : undefined;
+  const summary: WinSummary = {
+    arrowPoints,
+    heartBonus,
+    speedBonus,
+    total: run.score,
+    underPar: run.elapsedMs < run.parMs,
+    newBestScore: run.mode === 'classic' && !!prevBest && run.score > prevBest.score,
+    newBestTime: run.mode === 'classic' && !!prevBest && run.elapsedMs < prevBest.timeMs,
+    stars,
+  };
+  run.win = summary;
+  toastEl?.classList.remove('is-visible');
 
   if (run.mode === 'daily') {
     const todayKey = getTodayUtcKey();
@@ -354,15 +468,21 @@ function handleWin(): void {
       run.score,
       run.level.arrows.length,
       run.maxCombo,
+      run.elapsedMs,
     );
   }
   saveProgress(progress);
-  modal = 'complete';
-  renderModal();
+  // Let the last arrow land before the sheet rises.
+  launchConfetti(stars);
+  window.setTimeout(() => {
+    if (!run || !run.win) return;
+    modal = 'complete';
+    renderModal();
+  }, 420);
 }
 
 function handleUndo(): void {
-  if (!run || !renderer || run.undoStack.length === 0 || modal !== 'none') return;
+  if (!run || !renderer || run.undoStack.length === 0 || modal !== 'none' || run.win) return;
   sound.unlock();
   const last = run.undoStack.pop()!;
   const arrow = run.level.arrows.find((a) => a.id === last.arrowId);
@@ -376,13 +496,14 @@ function handleUndo(): void {
   run.hintArrowId = null;
   renderer.setHintArrow(null);
   renderer.restoreArrow(arrow);
+  if (timerInterval === null && run.hearts > 0) startTimer();
   sound.playTap();
   hapticLight();
   updateHud();
 }
 
 async function handleHint(): Promise<void> {
-  if (!run || !renderer || modal !== 'none') return;
+  if (!run || !renderer || modal !== 'none' || run.win) return;
   sound.unlock();
   const targetId = findBestHintArrowId(
     run.level.arrows,
@@ -433,14 +554,21 @@ function renderScreen(): void {
     const dailyDone = progress.dailyRecords[todayKey]?.cleared === true;
     const streak = getActiveStreak(progress, todayKey);
     const nextSpec = getClassicLevelSpec(progress.currentLevel);
+    const totalStars = Object.values(progress.levelStars).reduce((a, b) => a + b, 0);
 
     appEl.innerHTML = `
       <main class="home-screen">
         <header class="home-top">
+          <div class="home-top-chips">
           <div class="streak-chip" aria-label="Daily streak ${streak}">
             ${ICONS.flame}
             <span class="mono">${streak}</span>
             <span>streak</span>
+          </div>
+          <div class="streak-chip stars-chip" aria-label="${totalStars} stars earned">
+            ${ICONS.star}
+            <span class="mono">${totalStars}</span>
+          </div>
           </div>
           <div class="home-top-actions">
             <button id="btn-home-theme" class="icon-btn" aria-label="Toggle theme">
@@ -454,10 +582,10 @@ function renderScreen(): void {
 
         <section class="home-hero">
           <div class="hero-emblem" aria-hidden="true">
-            ${ICONS.emblem}
+            ${heroDemoSvg()}
           </div>
           <h1 class="home-title">Arrow Cascade</h1>
-          <p class="home-tagline">Tap arrows with a clear lane. Chain combos without a mistake.</p>
+          <p class="home-tagline">Free every arrow. Tap fast to build a Cascade, beat par for a speed bonus.</p>
         </section>
 
         <section class="home-actions">
@@ -530,24 +658,36 @@ function renderScreen(): void {
               <span>${spec.isDaily ? `Daily #${spec.id}` : spec.label}</span>
               ${spec.isMaster ? '<span class="master-tag">Master</span>' : ''}
             </div>
-            <div class="hud-metrics mono">
-              <span id="hud-progress">0/${run.level.arrows.length}</span>
-              <span>·</span>
-              <span id="hud-timer">0:00</span>
-              <span>·</span>
-              <span id="hud-score">0</span>
+            <div class="hud-metrics">
+              <span class="mono" id="hud-progress">0/${run.level.arrows.length}</span>
+              <span>arrows freed</span>
             </div>
           </div>
 
-          <div class="hud-right">
-            <div id="hearts-row" class="hearts-row" aria-label="${run.hearts} hearts remaining"></div>
-            <button id="btn-hud-settings" class="icon-btn" aria-label="Settings">
-              ${ICONS.gear}
-            </button>
-          </div>
+          <button id="btn-hud-settings" class="icon-btn" aria-label="Settings">
+            ${ICONS.gear}
+          </button>
         </header>
 
+
+
         <section class="board-stage">
+        <section class="stat-bar" aria-label="Score, time and hearts">
+            <div class="stat-card score-card">
+              <div class="stat-card-label">Score</div>
+              <div class="stat-card-val mono" id="hud-score">0</div>
+            </div>
+            <div class="stat-card time-card" id="time-card">
+              <div class="stat-card-label">${ICONS.bolt}<span>Par ${formatClock(run.parMs)}</span></div>
+              <div class="stat-card-val mono" id="hud-timer">0:00</div>
+              <div class="par-track"><div id="par-fill" class="par-fill"></div></div>
+              <div class="par-caption mono" id="hud-par"></div>
+            </div>
+            <div class="stat-card hearts-card">
+              <div class="stat-card-label">Hearts</div>
+              <div id="hearts-row" class="hearts-row" aria-label="${run.hearts} hearts remaining"></div>
+            </div>
+          </section>
           <div class="progress-strip">
             <div class="progress-track">
               <div id="progress-fill" class="progress-fill"></div>
@@ -665,22 +805,28 @@ function renderModal(): void {
             .join('')}
         </div>
 
-        <div class="stat-grid">
-          <div class="stat-box">
-            <div class="stat-val mono">${run.score}</div>
-            <div class="stat-label">Score</div>
+        <div class="win-total">
+          <div class="win-total-val mono" id="win-total">${(run.win?.total ?? run.score).toLocaleString('en-US')}</div>
+          <div class="win-total-label">${run.win?.newBestScore ? '<span class="best-tag">New best</span>' : 'Total score'}</div>
+        </div>
+
+        <div class="breakdown">
+          <div class="breakdown-row"><span>Arrows &amp; cascades</span><span class="mono">${(run.win?.arrowPoints ?? 0).toLocaleString('en-US')}</span></div>
+          <div class="breakdown-row"><span>Hearts left ${run.hearts}/${run.maxHearts}</span><span class="mono">+${run.win?.heartBonus ?? 0}</span></div>
+          <div class="breakdown-row${run.win?.underPar ? ' is-speed' : ''}">
+            <span>${ICONS.bolt} ${formatClock(run.elapsedMs)} vs par ${formatClock(run.parMs)}${run.win?.newBestTime ? ' · fastest yet' : ''}</span>
+            <span class="mono">+${run.win?.speedBonus ?? 0}</span>
           </div>
-          <div class="stat-box">
-            <div class="stat-val mono">${formatClock(run.elapsedMs)}</div>
-            <div class="stat-label">Time</div>
-          </div>
+        </div>
+
+        <div class="stat-grid stat-grid-2">
           <div class="stat-box">
             <div class="stat-val mono">×${Math.max(1, run.maxCombo)}</div>
             <div class="stat-label">Max Cascade</div>
           </div>
           <div class="stat-box">
-            <div class="stat-val mono">${isDaily ? `${getActiveStreak(progress, todayKey)}🔥` : `${run.hearts}/${run.maxHearts}`}</div>
-            <div class="stat-label">${isDaily ? 'Daily Streak' : 'Hearts Left'}</div>
+            <div class="stat-val mono">${isDaily ? `${getActiveStreak(progress, todayKey)}🔥` : formatClock(progress.levelBest[run.level.spec.id]?.timeMs ?? run.elapsedMs)}</div>
+            <div class="stat-label">${isDaily ? 'Daily Streak' : 'Best Time'}</div>
           </div>
         </div>
 
@@ -801,7 +947,7 @@ function renderModal(): void {
           <button id="toggle-cb" class="toggle-switch" role="switch" aria-checked="${s.colorblind}"></button>
         </div>
 
-        <div class="version-foot mono">Arrow Cascade v1.0.0 · Offline-first</div>
+        <div class="version-foot mono">Arrow Cascade v1.1.0 · Offline-first</div>
       </div>
     `;
     document.body.appendChild(backdrop);

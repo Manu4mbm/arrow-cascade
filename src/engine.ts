@@ -402,7 +402,7 @@ export function getClassicLevelSpec(levelNum: number): LevelSpec {
     ? (['diamond', 'heart', 'hourglass', 'frame'] as const)[
         Math.floor(n / 5) % 4
       ]
-    : MASK_ROTATION[(n * 3 + 1) % MASK_ROTATION.length];
+    : MASK_ROTATION[(n * 2 + 1) % MASK_ROTATION.length];
 
   const minLen = n >= 12 ? 3 : 2;
   const maxLen = Math.min(11, 5 + Math.floor(n / 4) + (isMaster ? 2 : 0));
@@ -420,7 +420,7 @@ export function getClassicLevelSpec(levelNum: number): LevelSpec {
     maxLen,
     turnChance: Math.min(0.76, 0.56 + n * 0.008),
     targetFill: 0.92,
-    attempts: isMaster ? 28 : 20,
+    attempts: isMaster ? 56 : 44,
   };
 }
 
@@ -451,7 +451,7 @@ export function getDailyLevelSpec(dateKey: string): LevelSpec {
     maxLen: 9,
     turnChance: 0.68,
     targetFill: 0.93,
-    attempts: 32,
+    attempts: 56,
   };
 }
 
@@ -922,7 +922,7 @@ export function generateLevel(spec: LevelSpec): LevelData {
     // Avoid trivial boards where almost everything clears immediately.
     const trivialPenalty = attempt.peelDepth <= 2 ? 25 : 0;
     const score =
-      fillRatio * 48 +
+      fillRatio * 90 +
       attempt.peelDepth * 6.5 +
       lockRatio * 24 +
       bends * 1.15 -
@@ -981,4 +981,21 @@ export function buildDailyShareText(
     `${hearts} · ${hintsUsed} hint${hintsUsed === 1 ? '' : 's'} · Max ×${Math.max(1, maxCascade)}`,
     rows.join(' '),
   ].join('\n');
+}
+
+/**
+ * Par time for a board: roughly 2.4 s per arrow plus a short read-the-board allowance,
+ * rounded to the nearest 5 s so it reads cleanly on the HUD.
+ */
+export function computeParMs(level: LevelData): number {
+  const arrows = level.arrows.length;
+  const depthAllowance = level.peelDepth * 1.2;
+  const raw = arrows * 2.4 + depthAllowance + 4;
+  return Math.max(15, Math.round(raw / 5) * 5) * 1000;
+}
+
+/** Points for finishing under par: 30 per whole second saved. */
+export function computeSpeedBonus(elapsedMs: number, parMs: number): number {
+  const savedSec = Math.floor(Math.max(0, parMs - elapsedMs) / 1000);
+  return savedSec * 30;
 }
